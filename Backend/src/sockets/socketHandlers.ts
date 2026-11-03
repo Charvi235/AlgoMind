@@ -15,6 +15,7 @@ import {
   joinRoomByCode,
   joinRandomQueue,
   leaveQueue,
+  leaveAllQueues,
   getRoomBySocket,
   getOpponent,
   getPlayer,
@@ -704,6 +705,26 @@ export function registerSocketHandlers(io: Server) {
         socket.emit("live_unavailable", { message: "Live matches are not available for this game yet." });
         return;
       }
+
+      // Pre-flight: check for an existing room on this socket.
+      const existingRoom = getRoomBySocket(socket.id);
+      if (existingRoom) {
+        if (existingRoom.status === "active") {
+          // Already in a live match — silently ignore the request.
+          return;
+        }
+        // In a waiting (invite) room — cancel it before queuing, exactly
+        // as cancel_room does, so the code cannot be used by anyone else.
+        if (existingRoom.status === "waiting") {
+          socket.leave(existingRoom.roomId);
+          removeRoom(existingRoom.roomId);
+        }
+      }
+
+      // Remove this socket from every queue before adding it to a new one
+      // (prevents duplicate entries if the client emits join_queue twice).
+      leaveAllQueues(socket.id);
+
       const username = await lookupUsername(userId);
 
       const room = joinRandomQueue(gameType, socket.id, userId, username);
@@ -741,14 +762,20 @@ export function registerSocketHandlers(io: Server) {
       const username = await lookupUsername(userId) ?? (socket.data.guestName as string | undefined);
       const existingRoom = getRoomBySocket(socket.id);
       if (existingRoom && existingRoom.status === "waiting") {
+        // Re-use the existing waiting room (idempotent create_room).
         socket.join(existingRoom.roomId);
         socket.emit("room_created", { roomId: existingRoom.roomId, code: existingRoom.code, gameType: existingRoom.gameType });
         return;
       }
       if (existingRoom && existingRoom.status !== "waiting") {
+        // Already in an active match — block.
         socket.emit("live_unavailable", { message: "You already have an active match." });
         return;
       }
+
+      // Remove from every queue before creating an invite room so the socket
+      // cannot appear in both a queue and a waiting room simultaneously.
+      leaveAllQueues(socket.id);
 
       const room = createRoom(gameType, socket.id, userId, username);
       if (!room) {
@@ -780,6 +807,24 @@ export function registerSocketHandlers(io: Server) {
         socket.emit("join_room_error", { message: "Live matches are not available for this game yet." });
         return;
       }
+
+      // Pre-flight: check for an existing room on this socket.
+      const existingRoomForJoiner = getRoomBySocket(socket.id);
+      if (existingRoomForJoiner) {
+        if (existingRoomForJoiner.status === "active") {
+          // Already in a live match — ignore silently.
+          return;
+        }
+        // In a waiting (invite) room the player created — cancel it first.
+        if (existingRoomForJoiner.status === "waiting") {
+          socket.leave(existingRoomForJoiner.roomId);
+          removeRoom(existingRoomForJoiner.roomId);
+        }
+      }
+
+      // Also leave every random queue so there are no stale entries.
+      leaveAllQueues(socket.id);
+
       const username = await lookupUsername(userId) ?? (socket.data.guestName as string | undefined);
 
       const room = joinRoomByCode(code, socket.id, userId, username);
