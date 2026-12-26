@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveBstFinalOutcome } from "./bstController";
+import { getBstTraversal, resolveBstFinalOutcome } from "./bstController";
 
 const numbers = [50, 30, 70, 20, 40, 60, 80];
 const deadline = new Date("2026-10-28T12:00:00.000Z");
@@ -31,4 +31,11 @@ test("BST submission requires every placement", () => {
   const result = resolveBstFinalOutcome(numbers, deadline, true, 5, deadline.getTime() - 1);
   assert.equal(result.validCompletion, false);
   assert.equal(result.score, 0);
+});
+
+test("BST traversal answers are computed from the round's insertion sequence", () => {
+  const treeNumbers = [40, 20, 60, 10, 30, 50, 70];
+  assert.deepEqual(getBstTraversal(treeNumbers, "inorder"), [10, 20, 30, 40, 50, 60, 70]);
+  assert.deepEqual(getBstTraversal(treeNumbers, "preorder"), [40, 20, 10, 30, 60, 50, 70]);
+  assert.deepEqual(getBstTraversal(treeNumbers, "postorder"), [10, 30, 20, 50, 70, 60, 40]);
 });

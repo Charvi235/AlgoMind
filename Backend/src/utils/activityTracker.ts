@@ -8,6 +8,7 @@
 
 import User from "../models/User";
 import UserActivity from "../models/UserActivity";
+import type { ClientSession } from "mongoose";
 
 function todayDateOnly(): Date {
   const d = new Date();
@@ -26,18 +27,26 @@ function isYesterday(date: Date, today: Date): boolean {
 export async function recordActivityAndXP(
   userId: string,
   xpEarned: number,
-  submissionCount = 1
+  submissionCount = 1,
+  session?: ClientSession
 ): Promise<void> {
   const today = todayDateOnly();
 
-  await UserActivity.findOneAndUpdate(
+  let activityUpdate = UserActivity.findOneAndUpdate(
     { user_id: userId, activity_date: today },
     { $inc: { submission_count: submissionCount, points_earned: xpEarned } },
     { upsert: true, returnDocument: "after" }
   );
+  if (session) activityUpdate = activityUpdate.session(session);
+  await activityUpdate;
 
-  const user = await User.findById(userId);
-  if (!user) return;
+  let userQuery = User.findById(userId);
+  if (session) userQuery = userQuery.session(session);
+  const user = await userQuery;
+  if (!user) {
+    if (session) throw new Error(`Cannot record XP: user ${userId} was not found.`);
+    return;
+  }
 
   const last = user.last_active_date ? new Date(user.last_active_date) : null;
   if (last) last.setUTCHours(0, 0, 0, 0);
@@ -51,5 +60,6 @@ export async function recordActivityAndXP(
   user.longest_streak = Math.max(user.longest_streak, newStreak);
   user.last_active_date = today;
   user.totalXP += xpEarned;
-  await user.save();
+  if (session) await user.save({ session });
+  else await user.save();
 }

@@ -489,11 +489,19 @@ import {
 } from "react";
 import * as d3 from "d3";
 import { motion, AnimatePresence } from "framer-motion";
-import { CheckCircle2, RotateCcw, TreePine } from "lucide-react";
+import {
+  CheckCircle2,
+  GitBranch,
+  ListOrdered,
+  RotateCcw,
+  Route,
+  TreePine,
+  XCircle,
+} from "lucide-react";
 import Card from "../ui/Card";
 import Button from "../ui/Button";
 import { socket } from "../../lib/socket";
-import { getToken } from "../../lib/auth";
+import { clearToken, getToken } from "../../lib/auth";
 
 // ─── Theme ────────────────────────────────────────────────────────────────────
 const C = {
@@ -526,8 +534,21 @@ export interface BSTRoundResponse {
     matchId?: string;
     numbers?: number[];
     deadlineAt?: string;
+    gameMode?: BSTGameMode;
+    round?: number;
+    finalized?: boolean;
+    completed?: boolean;
+    xpAwarded?: boolean;
+    score?: number;
+    attempts?: number;
   };
 }
+
+type BSTQuestionData = NonNullable<BSTRoundResponse["data"]> & {
+  matchId: string;
+  numbers: number[];
+  deadlineAt: string;
+};
 
 export interface ValidateResponse {
   valid: boolean;
@@ -578,24 +599,123 @@ export interface ValidateResponse {
 //   }
 // }
 // 1. GET /api/games/bst/question
-async function fetchBSTQuestion(round: number, requestId: string): Promise<{ numbers: number[]; matchId?: string; deadlineAt?: string }> {
+async function fetchBSTQuestion(
+  round: number,
+  requestId: string,
+  gameMode?: Exclude<BSTGameMode, "construct">
+): Promise<BSTQuestionData> {
   const params = new URLSearchParams({ round: String(round), requestId });
+  if (gameMode) params.set("mode", gameMode);
   const token = getToken();
   const res = await fetch(`${API_BASE}/api/games/bst/question?${params}`, {
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
   });
-  if (!res.ok) throw new Error(`Failed to fetch question: ${res.statusText}`);
-  
-  const json: BSTRoundResponse = await res.json();
-  const sequence = json?.data?.numbers || [];
-  const matchId = json?.data?.matchId;
-  const deadlineAt = json?.data?.deadlineAt;
-
-  if (!Array.isArray(sequence) || sequence.length === 0) {
-    throw new Error("API returned an empty question sequence.");
+  if (res.status === 401 && gameMode) {
+    clearToken();
+    window.location.assign("/login");
+    throw new Error("Your session expired. Log in again to save BST XP.");
   }
+  const json: BSTRoundResponse | null = await res.json().catch(() => null);
+  if (!res.ok || json?.success !== true || !json.data) {
+    throw new Error(`Failed to fetch question (${res.status})`);
+  }
+  const { matchId, numbers, deadlineAt } = json.data;
+  if (typeof matchId !== "string" || !Array.isArray(numbers) || numbers.length === 0 ||
+    typeof deadlineAt !== "string") {
+    throw new Error("API returned an invalid question.");
+  }
+  return { ...json.data, matchId, numbers, deadlineAt };
+}
 
-  return { numbers: sequence, matchId, deadlineAt };
+interface BSTTraversalQuestion {
+  matchId: string;
+  numbers: number[];
+  deadlineAt: string;
+  finalized: boolean;
+  completed: boolean;
+  xpAwarded: boolean;
+  score: number;
+  attempts: number;
+}
+
+interface BSTTraversalSubmission {
+  correct: boolean;
+  finalized: boolean;
+  xpAwarded: boolean;
+  score: number;
+  attempts: number;
+  totalXP: number;
+  xpToday: number;
+}
+
+async function fetchBSTTraversalQuestion(
+  mode: Exclude<BSTGameMode, "construct">,
+  round: number,
+  requestId: string
+): Promise<BSTTraversalQuestion> {
+  const data = await fetchBSTQuestion(round, requestId, mode);
+  if (!data.matchId || !data.numbers || !data.deadlineAt) {
+    throw new Error("Server returned an invalid traversal question.");
+  }
+  return {
+    matchId: data.matchId,
+    numbers: data.numbers,
+    deadlineAt: data.deadlineAt,
+    finalized: data.finalized ?? false,
+    completed: data.completed ?? false,
+    xpAwarded: data.xpAwarded ?? false,
+    score: data.score ?? 0,
+    attempts: data.attempts ?? 0,
+  };
+}
+
+async function submitBSTTraversalAnswer(
+  matchId: string,
+  answer?: number[],
+  skip = false,
+  placed: number[] = [],
+  attempts = 0
+): Promise<BSTTraversalSubmission> {
+  const token = getToken();
+  const res = await fetch(`${API_BASE}/api/games/bst/submit`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({
+      matchId,
+      answer,
+      skip,
+      completed: !skip,
+      placed,
+      attempts,
+    }),
+  });
+  if (res.status === 401) {
+    clearToken();
+    window.location.assign("/login");
+    throw new Error("Your session expired. Log in again to save BST XP.");
+  }
+  const payload = await res.json().catch(() => null) as
+    | {
+        success?: boolean;
+        message?: string;
+        data?: Partial<BSTTraversalSubmission> & { completed?: boolean };
+      }
+    | null;
+  if (!res.ok || payload?.success !== true || !payload.data) {
+    throw new Error(payload?.message || `Failed to submit traversal answer (${res.status})`);
+  }
+  return {
+    correct: payload.data.correct ?? payload.data.completed === true,
+    finalized: payload.data.finalized ?? true,
+    xpAwarded: payload.data.xpAwarded ?? (payload.data.score ?? 0) > 0,
+    score: payload.data.score ?? 0,
+    attempts: payload.data.attempts ?? attempts,
+    totalXP: payload.data.totalXP ?? 0,
+    xpToday: payload.data.xpToday ?? 0,
+  };
 }
 
 // 2. POST /api/games/bst/validate
@@ -660,6 +780,55 @@ interface BSTNode {
   right: BSTNode | null;
 }
 
+type BSTGameMode = "construct" | "inorder" | "preorder" | "postorder";
+type TraversalFeedback = { correct: boolean; message: string };
+
+const BST_SESSION_ROUNDS = 4;
+const BST_MODE_STORAGE_KEY = "algomind.bst.solo-mode";
+const BST_TRAVERSAL_SESSION_KEY = "algomind.bst.traversal-session";
+
+function readStoredGameMode(): BSTGameMode | null {
+  const storedMode = window.sessionStorage.getItem(BST_MODE_STORAGE_KEY);
+  return storedMode === "construct" || storedMode === "inorder" ||
+    storedMode === "preorder" || storedMode === "postorder"
+    ? storedMode
+    : null;
+}
+
+function parseTraversalAnswer(input: string): number[] | null {
+  const values = input.split(",").map((value) => value.trim());
+  if (values.some((value) => !/^-?\d+$/.test(value))) return null;
+  const parsed = values.map(Number);
+  return parsed.every(Number.isSafeInteger) ? parsed : null;
+}
+
+function getTraversalValues(
+  root: BSTNode | null,
+  mode: Exclude<BSTGameMode, "construct">
+): number[] {
+  if (!root) return [];
+  const left = getTraversalValues(root.left, mode);
+  const right = getTraversalValues(root.right, mode);
+  if (mode === "inorder") return [...left, root.value, ...right];
+  if (mode === "preorder") return [root.value, ...left, ...right];
+  return [...left, ...right, root.value];
+}
+
+function getTraversalRequestId(mode: Exclude<BSTGameMode, "construct">, round: number): string {
+  let sessionId = window.sessionStorage.getItem(BST_TRAVERSAL_SESSION_KEY);
+  if (!sessionId) {
+    sessionId = crypto.randomUUID();
+    window.sessionStorage.setItem(BST_TRAVERSAL_SESSION_KEY, sessionId);
+  }
+  const requestKey = `algomind.bst.traversal-request.${sessionId}.${mode}.${round}`;
+  let requestId = window.sessionStorage.getItem(requestKey);
+  if (!requestId) {
+    requestId = crypto.randomUUID();
+    window.sessionStorage.setItem(requestKey, requestId);
+  }
+  return requestId;
+}
+
 function bstInsert(root: BSTNode | null, value: number): BSTNode {
   if (!root) return { value, left: null, right: null };
   if (value < root.value) return { ...root, left:  bstInsert(root.left,  value) };
@@ -722,6 +891,10 @@ export default function BSTBoard({
   mode = "solo",
   onRoundChange,
 }: BSTBoardProps) {
+  const [bstGameMode, setBSTGameMode] = useState<BSTGameMode | null>(() => {
+    if (mode === "live") return "construct";
+    return round > 1 ? readStoredGameMode() : null;
+  });
   const [numbers,   setNumbers]   = useState<number[]>([]);
   const [queue,     setQueue]     = useState<number[]>([]);
   const [placed,    setPlaced]    = useState<number[]>([]);
@@ -738,6 +911,13 @@ export default function BSTBoard({
   const [errorSlot,   setErrorSlot]   = useState<SlotInfo | null>(null);
   const [matchEndsAt, setMatchEndsAt] = useState<number | null>(null);
   const [moveFeedback, setMoveFeedback] = useState<string | null>(null);
+  const [traversalInput, setTraversalInput] = useState("");
+  const [traversalFeedback, setTraversalFeedback] = useState<TraversalFeedback | null>(null);
+  const [traversalSubmitError, setTraversalSubmitError] = useState<string | null>(null);
+  const [traversalSubmitting, setTraversalSubmitting] = useState(false);
+  const [traversalAttempts, setTraversalAttempts] = useState(0);
+  const [traversalCorrect, setTraversalCorrect] = useState(false);
+  const [traversalScore, setTraversalScore] = useState(0);
   const [opponentProgress, setOpponentProgress] = useState<{ username?: string; correctCount: number; attempts: number; accuracy: number; nextExpectedIndex: number; finished: boolean } | null>(null);
   const [matchFinished, setMatchFinished] = useState(false);
   const [matchCountdownMs, setMatchCountdownMs] = useState<number | null>(null);
@@ -790,20 +970,90 @@ export default function BSTBoard({
     }
   }, [round, setupRound]);
 
+  const loadTraversalQuestion = useCallback(async (selectedMode: Exclude<BSTGameMode, "construct">) => {
+    setLoading(true);
+    setLoadError(null);
+    try {
+      const question = await fetchBSTTraversalQuestion(
+        selectedMode,
+        round,
+        getTraversalRequestId(selectedMode, round)
+      );
+      if (!question.matchId || !Array.isArray(question.numbers) || question.numbers.length < 2) {
+        throw new Error("Server returned an invalid traversal question.");
+      }
+      const deadlineMs = Date.parse(question.deadlineAt);
+      if (!Number.isFinite(deadlineMs)) {
+        throw new Error("Server returned an invalid traversal deadline.");
+      }
+      setMatchId(question.matchId);
+      setNumbers(question.numbers);
+      roundDeadlineRef.current = deadlineMs;
+      roundFinalizedRef.current = question.finalized;
+      roundAttemptsRef.current = question.attempts;
+      const remainingSeconds = Math.max(0, Math.min(60, Math.ceil((deadlineMs - Date.now()) / 1000)));
+      setRoundRemainingSeconds(remainingSeconds);
+      onRoundTimerChange?.(remainingSeconds);
+      setTree(question.numbers.reduce<BSTNode | null>(
+        (currentTree, value) => bstInsert(currentTree, value),
+        null
+      ));
+      setTraversalInput("");
+      setTraversalAttempts(question.attempts);
+      setTraversalScore(question.score);
+      setTraversalCorrect(question.completed && question.finalized && question.xpAwarded);
+      setTraversalFeedback(question.finalized
+        ? {
+            correct: question.completed && question.xpAwarded,
+            message: question.completed
+              ? question.xpAwarded
+                ? "This round was already completed and its XP was saved."
+                : "This round needs XP confirmation. Submit the correct sequence to safely retry."
+              : "This round was already finished without a correct answer.",
+          }
+        : null);
+      setTraversalSubmitError(null);
+      setLoading(false);
+    } catch (error) {
+      setLoadError(error instanceof Error ? error.message : "Failed to load traversal question.");
+      setLoading(false);
+    }
+  }, [round, onRoundTimerChange]);
+
+  const selectGameMode = useCallback((selectedMode: BSTGameMode) => {
+    window.sessionStorage.setItem(BST_MODE_STORAGE_KEY, selectedMode);
+    if (selectedMode !== "construct" && round === 1) {
+      window.sessionStorage.setItem(BST_TRAVERSAL_SESSION_KEY, crypto.randomUUID());
+    }
+    setTraversalInput("");
+    setTraversalFeedback(null);
+    setTraversalSubmitError(null);
+    setTraversalAttempts(0);
+    setTraversalCorrect(false);
+    setTraversalScore(0);
+    setTree(null);
+    setLoading(true);
+    setBSTGameMode(selectedMode);
+  }, [round]);
+
   useEffect(() => {
     if (mode !== "live" || !matchEndsAt) return;
     const id = window.setInterval(() => setClockNow(Date.now()), 250);
     return () => window.clearInterval(id);
   }, [mode, matchEndsAt]);
 
-  // ── Solo Mode: Call GET /api/bst/question ──────────────────────────────────
+  // ── Solo Mode: load Construct Tree rounds from the existing BST API ─────────
   useEffect(() => {
-    if (mode !== "solo") return;
-    void loadQuestionFromAPI();
-  }, [round, mode, loadQuestionFromAPI]);
+    if (mode !== "solo" || !bstGameMode) return;
+    if (bstGameMode === "construct") {
+      void loadQuestionFromAPI();
+    } else {
+      void loadTraversalQuestion(bstGameMode);
+    }
+  }, [round, mode, bstGameMode, loadQuestionFromAPI, loadTraversalQuestion]);
 
   useEffect(() => {
-    if (mode !== "solo") return;
+    if (mode !== "solo" || !bstGameMode) return;
 
     const tick = () => {
       const deadline = roundDeadlineRef.current;
@@ -817,6 +1067,36 @@ export default function BSTBoard({
       if (remainingMs > 0) return;
 
       roundFinalizedRef.current = true;
+      if (bstGameMode !== "construct") {
+        if (!matchId) {
+          roundFinalizedRef.current = false;
+          return;
+        }
+        setTraversalSubmitting(true);
+        void submitBSTTraversalAnswer(matchId, undefined, true, [], roundAttemptsRef.current)
+          .then((result) => {
+            roundFinalizedRef.current = true;
+            onRoundComplete?.({
+              correctActions: 0,
+              totalActions: 1,
+              completed: false,
+              matchId,
+              score: 0,
+              attempts: result.attempts,
+            });
+          })
+          .catch((error) => {
+            roundFinalizedRef.current = false;
+            setTraversalSubmitError(error instanceof Error
+              ? `${error.message} Retrying round finalization.`
+              : "Couldn't finalize the expired round. Retrying.");
+          })
+          .finally(() => {
+            setTraversalSubmitting(false);
+          });
+        return;
+      }
+
       void submitScoreAPI(matchId, false, placedRef.current.slice(1), roundAttemptsRef.current)
         .then((result) => onRoundComplete?.({
           correctActions: 0,
@@ -835,7 +1115,7 @@ export default function BSTBoard({
     tick();
     const interval = window.setInterval(tick, 250);
     return () => window.clearInterval(interval);
-  }, [mode, matchId, onRoundComplete, onRoundTimerChange]);
+  }, [mode, bstGameMode, matchId, onRoundComplete, onRoundTimerChange]);
 
   // ── Live Mode: Socket Event Listeners ──────────────────────────────────────
   useEffect(() => {
@@ -953,10 +1233,110 @@ export default function BSTBoard({
   const handleReset = useCallback(() => {
     setScore(0);
     onReset?.();
-    if (mode === "solo") {
+    if (mode === "solo" && bstGameMode === "construct") {
       loadQuestionFromAPI();
     }
-  }, [onReset, mode, loadQuestionFromAPI]);
+  }, [onReset, mode, bstGameMode, loadQuestionFromAPI]);
+
+  const handleTraversalSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (traversalCorrect || traversalSubmitting || roundFinalizedRef.current) return;
+
+    const submitted = parseTraversalAnswer(traversalInput);
+    if (!submitted) {
+      setTraversalFeedback({
+        correct: false,
+        message: "Enter every node as a comma-separated integer.",
+      });
+      return;
+    }
+    const expected = bstGameMode && bstGameMode !== "construct"
+      ? getTraversalValues(tree, bstGameMode)
+      : [];
+    const correct = submitted.length === expected.length &&
+      submitted.every((value, index) => value === expected[index]);
+    if (!correct) {
+      const nextAttempts = traversalAttempts + 1;
+      setTraversalAttempts(nextAttempts);
+      roundAttemptsRef.current = nextAttempts;
+      setTraversalFeedback({
+        correct: false,
+        message: "Not quite. Review the tree and try again, or continue to the next round.",
+      });
+      return;
+    }
+    if (!matchId) {
+      setTraversalSubmitError("This traversal round is missing its server ID. Reload the round to retry.");
+      return;
+    }
+
+    setTraversalSubmitting(true);
+    setTraversalSubmitError(null);
+    try {
+      const result = await submitBSTTraversalAnswer(
+        matchId,
+        submitted,
+        false,
+        numbers.slice(1),
+        traversalAttempts + 1
+      );
+      setTraversalAttempts(result.attempts);
+      roundAttemptsRef.current = result.attempts;
+      setTraversalScore(result.score);
+      roundFinalizedRef.current = result.finalized;
+      if (result.correct && result.finalized && result.xpAwarded) {
+        setTraversalCorrect(true);
+        setTraversalFeedback({ correct: true, message: `Correct traversal! ${result.score} XP saved.` });
+      } else if (result.correct && result.finalized) {
+        setTraversalSubmitError("The answer is correct, but XP was not confirmed as saved. Retry the same answer.");
+      } else if (result.finalized) {
+        setTraversalCorrect(false);
+        setTraversalFeedback({
+          correct: false,
+          message: "This round is already finished. No XP was awarded.",
+        });
+      } else {
+        setTraversalCorrect(false);
+        setTraversalFeedback({
+          correct: false,
+          message: "Not quite. Review the tree and try again, or continue to the next round.",
+        });
+      }
+    } catch (error) {
+      setTraversalSubmitError(error instanceof Error
+        ? `${error.message} Your answer is still here; you can safely retry.`
+        : "Couldn't save your answer. Your answer is still here; you can safely retry.");
+    } finally {
+      setTraversalSubmitting(false);
+    }
+  };
+
+  const advanceTraversalRound = async () => {
+    if (!matchId || traversalSubmitting) return;
+    roundFinalizedRef.current = true;
+    setTraversalSubmitting(true);
+    setTraversalSubmitError(null);
+    try {
+      const result = traversalCorrect
+        ? { score: traversalScore, attempts: traversalAttempts }
+        : await submitBSTTraversalAnswer(matchId, undefined, true, [], traversalAttempts);
+      onRoundComplete?.({
+        correctActions: traversalCorrect ? 1 : 0,
+        totalActions: 1,
+        completed: traversalCorrect,
+        matchId,
+        score: result.score,
+        attempts: result.attempts,
+      });
+    } catch (error) {
+      roundFinalizedRef.current = traversalCorrect;
+      setTraversalSubmitError(error instanceof Error
+        ? `${error.message} Please retry before leaving this round.`
+        : "Couldn't finalize this round. Please retry before leaving.");
+    } finally {
+      setTraversalSubmitting(false);
+    }
+  };
 
   function computeSlots(root: BSTNode | null): SlotInfo[] {
     if (!root) return [];
@@ -1044,30 +1424,34 @@ export default function BSTBoard({
         .text(d.value);
     });
 
-    const slots = computeSlots(tree);
-    slotsRef.current = slots;
-    const slotGroup = svg.append("g");
-    slots.forEach((slot) => {
-      const isHovered = hoveredSlot?.parentValue === slot.parentValue && hoveredSlot?.side === slot.side;
-      const isError   = errorSlot?.parentValue === slot.parentValue   && errorSlot?.side === slot.side;
-      const stroke  = isError ? C.error : isHovered ? C.gold : C.panelBorder;
-      const filter  = isHovered ? "url(#bst-glow-gold)" : isError ? "url(#bst-glow-err)" : "none";
-      const opacity = isHovered || isError ? 0.9 : 0.35;
-      slotGroup.append("circle")
-        .attr("cx", slot.x).attr("cy", slot.y).attr("r", NODE_R - 4)
-        .attr("fill", "none").attr("stroke", stroke)
-        .attr("stroke-width", isHovered || isError ? 2 : 1)
-        .attr("stroke-dasharray", isHovered || isError ? "none" : "4 3")
-        .attr("opacity", opacity).attr("filter", filter);
-      slotGroup.append("text")
-        .attr("x", slot.x).attr("y", slot.y)
-        .attr("text-anchor", "middle").attr("dominant-baseline", "central")
-        .attr("fill", isHovered ? C.gold : C.textMuted)
-        .attr("font-size", "10px").attr("font-family", "JetBrains Mono, monospace")
-        .attr("pointer-events", "none").attr("opacity", opacity)
-        .text(slot.side === "left" ? "L" : "R");
-    });
-  }, [tree, hoveredSlot, errorSlot, pulseNode]);
+    if (mode === "live" || bstGameMode === "construct") {
+      const slots = computeSlots(tree);
+      slotsRef.current = slots;
+      const slotGroup = svg.append("g");
+      slots.forEach((slot) => {
+        const isHovered = hoveredSlot?.parentValue === slot.parentValue && hoveredSlot?.side === slot.side;
+        const isError   = errorSlot?.parentValue === slot.parentValue   && errorSlot?.side === slot.side;
+        const stroke  = isError ? C.error : isHovered ? C.gold : C.panelBorder;
+        const filter  = isHovered ? "url(#bst-glow-gold)" : isError ? "url(#bst-glow-err)" : "none";
+        const opacity = isHovered || isError ? 0.9 : 0.35;
+        slotGroup.append("circle")
+          .attr("cx", slot.x).attr("cy", slot.y).attr("r", NODE_R - 4)
+          .attr("fill", "none").attr("stroke", stroke)
+          .attr("stroke-width", isHovered || isError ? 2 : 1)
+          .attr("stroke-dasharray", isHovered || isError ? "none" : "4 3")
+          .attr("opacity", opacity).attr("filter", filter);
+        slotGroup.append("text")
+          .attr("x", slot.x).attr("y", slot.y)
+          .attr("text-anchor", "middle").attr("dominant-baseline", "central")
+          .attr("fill", isHovered ? C.gold : C.textMuted)
+          .attr("font-size", "10px").attr("font-family", "JetBrains Mono, monospace")
+          .attr("pointer-events", "none").attr("opacity", opacity)
+          .text(slot.side === "left" ? "L" : "R");
+      });
+    } else {
+      slotsRef.current = [];
+    }
+  }, [tree, hoveredSlot, errorSlot, pulseNode, mode, bstGameMode]);
 
   const handleChipDragStart = (e: React.DragEvent<HTMLDivElement>, value: number) => {
     dragValRef.current = value;
@@ -1191,11 +1575,88 @@ export default function BSTBoard({
     ? (matchEndsAt ? Math.max(0, Math.ceil(liveTimeLeftMs / 1000)) : matchCountdownMs ? Math.max(0, Math.ceil(matchCountdownMs / 1000)) : 0)
     : 0;
 
+  if (mode === "solo" && !bstGameMode) {
+    const gameModes: Array<{
+      id: BSTGameMode;
+      title: string;
+      description: string;
+      Icon: typeof TreePine;
+      accent: string;
+    }> = [
+      {
+        id: "construct",
+        title: "Construct Tree",
+        description: "Place each number in its correct position to build a valid BST.",
+        Icon: TreePine,
+        accent: "text-gold",
+      },
+      {
+        id: "inorder",
+        title: "In-order Traversal",
+        description: "Visit the left subtree, root, then right subtree.",
+        Icon: GitBranch,
+        accent: "text-node",
+      },
+      {
+        id: "preorder",
+        title: "Pre-order Traversal",
+        description: "Visit the root, left subtree, then right subtree.",
+        Icon: ListOrdered,
+        accent: "text-teal",
+      },
+      {
+        id: "postorder",
+        title: "Post-order Traversal",
+        description: "Visit the left subtree, right subtree, then root.",
+        Icon: Route,
+        accent: "text-error",
+      },
+    ];
+
+    return (
+      <div className="flex flex-col gap-6">
+        <div>
+          <h2 className="font-sans text-2xl font-bold text-textPrimary">Choose a BST game mode</h2>
+          <p className="mt-1 text-sm text-textMuted">Build a tree or practice a traversal order.</p>
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          {gameModes.map(({ id, title, description, Icon, accent }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => selectGameMode(id)}
+              className="rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-node"
+            >
+              <Card className="h-full !p-5 transition-colors hover:!border-node">
+                <div className="flex h-full flex-col items-start gap-4">
+                  <Icon size={24} className={accent} aria-hidden="true" />
+                  <div>
+                    <h3 className="font-sans text-lg font-semibold text-textPrimary">{title}</h3>
+                    <p className="mt-1 text-sm leading-relaxed text-textMuted">{description}</p>
+                  </div>
+                  <span className="mt-auto text-sm font-semibold text-node">Play mode →</span>
+                </div>
+              </Card>
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
   if (loadError) {
     return (
       <div className="flex flex-col items-center justify-center gap-4 py-24 text-center">
         <p className="text-sm text-error">{loadError}</p>
-        <Button variant="secondary" onClick={loadQuestionFromAPI}>Retry Request</Button>
+        <Button
+          variant="secondary"
+          onClick={() => {
+            if (bstGameMode && bstGameMode !== "construct") void loadTraversalQuestion(bstGameMode);
+            else void loadQuestionFromAPI();
+          }}
+        >
+          Retry Request
+        </Button>
       </div>
     );
   }
@@ -1210,6 +1671,113 @@ export default function BSTBoard({
         >
           Fetching new question from API…
         </motion.div>
+      </div>
+    );
+  }
+
+  if (mode === "solo" && bstGameMode && bstGameMode !== "construct") {
+    const traversalTitle = bstGameMode === "inorder"
+      ? "In-order"
+      : bstGameMode === "preorder"
+        ? "Pre-order"
+        : "Post-order";
+
+    return (
+      <div className="flex flex-col gap-5">
+        <Card className="!p-4 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <TreePine size={16} className="text-teal" aria-hidden="true" />
+            <span className="text-sm font-semibold text-textPrimary">{traversalTitle} Traversal</span>
+          </div>
+          <div className="flex items-center gap-4 text-sm">
+            <span className="text-textMuted">
+              Round <span className="font-mono font-bold text-textPrimary">{round}/{BST_SESSION_ROUNDS}</span>
+            </span>
+            <span className="text-textMuted">
+              Attempts <span className="font-mono font-bold text-textPrimary">{traversalAttempts}</span>
+            </span>
+            <span className="text-textMuted">
+              Score <span className="font-mono font-bold text-gold">{traversalScore}</span>
+            </span>
+          </div>
+        </Card>
+
+        <Card className="!p-2 overflow-hidden">
+          <svg
+            ref={svgRef}
+            viewBox={`0 0 ${SVG_W} ${SVG_H}`}
+            className="w-full h-auto"
+            aria-label="Binary search tree for traversal"
+            role="img"
+          />
+        </Card>
+
+        <Card className="!p-5">
+          <div className="flex flex-col gap-4">
+            <div>
+              <h2 className="font-sans text-lg font-semibold text-textPrimary">
+                Find the {traversalTitle} traversal of the given BST.
+              </h2>
+              <p className="mt-1 text-sm text-textMuted">Enter every node value in order, separated by commas.</p>
+            </div>
+            <form onSubmit={handleTraversalSubmit} className="flex flex-col gap-3 sm:flex-row">
+              <input
+                type="text"
+                inputMode="text"
+                autoComplete="off"
+                value={traversalInput}
+                onChange={(event) => setTraversalInput(event.target.value)}
+                disabled={traversalCorrect || traversalSubmitting}
+                placeholder="10, 20, 30, 40, 50"
+                aria-label={`${traversalTitle} traversal answer`}
+                className="min-w-0 flex-1 rounded-lg border border-panelBorder bg-background px-4 py-3 font-mono text-sm text-textPrimary placeholder:text-textMuted focus:border-node focus:outline-none focus:ring-1 focus:ring-node disabled:opacity-60"
+              />
+              <Button variant="primary" type="submit" disabled={traversalCorrect || traversalSubmitting}>
+                {traversalSubmitting ? "Saving..." : "Submit Answer"}
+              </Button>
+            </form>
+
+            {traversalSubmitError && (
+              <p role="alert" className="text-sm text-error">{traversalSubmitError}</p>
+            )}
+
+            {traversalFeedback && (
+              <div
+                role="status"
+                className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-sm ${
+                  traversalFeedback.correct
+                    ? "border-teal/40 bg-teal/10 text-teal"
+                    : "border-error/40 bg-error/10 text-error"
+                }`}
+              >
+                {traversalFeedback.correct
+                  ? <CheckCircle2 size={17} className="mt-0.5 shrink-0" aria-hidden="true" />
+                  : <XCircle size={17} className="mt-0.5 shrink-0" aria-hidden="true" />}
+                <span>{traversalFeedback.message}</span>
+              </div>
+            )}
+
+            {traversalFeedback && (
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                {!traversalFeedback.correct && (
+                  <p className="text-xs text-textMuted">You can try again or skip this round.</p>
+                )}
+                <Button
+                  variant="secondary"
+                  onClick={() => void advanceTraversalRound()}
+                  disabled={traversalSubmitting}
+                  className="ml-auto"
+                >
+                  {traversalSubmitting
+                    ? "Saving..."
+                    : round >= BST_SESSION_ROUNDS
+                      ? "Finish Game"
+                      : "Next Round"}
+                </Button>
+              </div>
+            )}
+          </div>
+        </Card>
       </div>
     );
   }

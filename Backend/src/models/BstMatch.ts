@@ -3,6 +3,8 @@ import mongoose, { Schema, Document } from "mongoose";
 export interface IBstMatch extends Document {
   matchId: string;
   userId?: string;
+  gameMode: "construct" | "inorder" | "preorder" | "postorder";
+  round: number;
   numbers: number[];
   score: number;
   correctCount: number;
@@ -20,6 +22,12 @@ export interface IBstMatch extends Document {
 const BstMatchSchema: Schema = new Schema({
   matchId: { type: String, required: true, unique: true },
   userId: { type: String, required: false },
+  gameMode: {
+    type: String,
+    enum: ["construct", "inorder", "preorder", "postorder"],
+    default: "construct",
+  },
+  round: { type: Number, default: 1 },
   numbers: { type: [Number], required: true },
   score: { type: Number, default: 0 },
   correctCount: { type: Number, default: 0 },

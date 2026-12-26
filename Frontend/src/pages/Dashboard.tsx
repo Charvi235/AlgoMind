@@ -167,9 +167,11 @@ export default function Dashboard() {
   // ── Derived display values ────────────────────────────────────────────────
   const rankDisplay     = dash?.rank     != null ? `#${dash.rank}`        : "—";
   const accuracyDisplay = dash?.accuracy != null ? `${dash.accuracy}%`    : "—";
+  const totalXPDisplay  = dash           != null ? dash.totalXP.toLocaleString() : "—";
   const xpTodayDisplay  = dash           != null ? `+${dash.xpToday}`     : "+0";
 
   const stats = [
+    { label: "Total XP", value: totalXPDisplay, color: "text-gold" },
     { label: "Rank",     value: rankDisplay,     color: "text-textPrimary" },
     { label: "Accuracy", value: accuracyDisplay, color: "text-teal"        },
     { label: "XP Today", value: xpTodayDisplay,  color: "text-gold"        },
@@ -224,7 +226,7 @@ export default function Dashboard() {
         variants={staggerContainer}
         initial="hidden"
         animate="visible"
-        className="grid grid-cols-1 gap-4 sm:grid-cols-3"
+        className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
       >
         {stats.map((s) => (
           <motion.div key={s.label} variants={fadeUp}>
