@@ -1,6 +1,8 @@
+import dotenv from "dotenv";
+dotenv.config();
+
 import express from "express";
 import cors from "cors";
-import dotenv from "dotenv";
 import http from "http";
 import { Server as SocketIOServer } from "socket.io";
 import { connectDB } from "./config/db";
@@ -16,7 +18,6 @@ import sortingRoutes from "./routes/sortingRoutes";
 import { registerSortingSocketHandlers } from "./sockets/sortingSocketHandlers";
 import floydWarshallRoutes from "./routes/floydWarshallRoutes";
 import linearStructureRoutes from "./routes/linearStructureRoutes";
-dotenv.config();
 
 // Fail fast: a missing secret must crash the deploy loudly, never
 // silently turn every user into a guest or break auth.
