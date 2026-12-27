@@ -36,7 +36,11 @@ export async function recordActivityAndXP(
     { upsert: true, returnDocument: "after" }
   );
 
-  const user = await User.findById(userId);
+  // Read the current user to compute streak values, then write atomically.
+  // Using updateOne with $inc/$set instead of findById + save() prevents the
+  // lost-update race where two concurrent calls both read the same totalXP,
+  // each add xpEarned, and the second .save() overwrites the first.
+  const user = await User.findById(userId).select("current_streak longest_streak last_active_date").lean();
   if (!user) return;
 
   const last = user.last_active_date ? new Date(user.last_active_date) : null;
@@ -46,10 +50,17 @@ export async function recordActivityAndXP(
   if (!last || !isSameDay(last, today)) {
     newStreak = last && isYesterday(last, today) ? user.current_streak + 1 : 1;
   }
+  const newLongest = Math.max(user.longest_streak, newStreak);
 
-  user.current_streak = newStreak;
-  user.longest_streak = Math.max(user.longest_streak, newStreak);
-  user.last_active_date = today;
-  user.totalXP += xpEarned;
-  await user.save();
+  await User.updateOne(
+    { _id: userId },
+    {
+      $inc: { totalXP: xpEarned },
+      $set: {
+        current_streak:   newStreak,
+        longest_streak:   newLongest,
+        last_active_date: today,
+      },
+    },
+  );
 }

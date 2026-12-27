@@ -3,6 +3,9 @@ dotenv.config();
 
 import express from "express";
 import cors from "cors";
+
+import helmet from "helmet";
+
 import http from "http";
 import { Server as SocketIOServer } from "socket.io";
 import { connectDB } from "./config/db";
@@ -70,7 +73,12 @@ if (process.env.DEBUG_IP === "1") {
 
 app.use(cors(corsOptions));
 app.options(/.*/, cors(corsOptions));
-app.use(express.json());
+// Remove the Express fingerprint header and set standard security headers.
+// crossOriginResourcePolicy: cross-origin is required so the Vite/Vercel
+// frontend (a different origin) can fetch API responses and assets.
+app.disable("x-powered-by");
+app.use(helmet({ crossOriginResourcePolicy: { policy: "cross-origin" } }));
+app.use(express.json({ limit: "100kb" }));
 
 app.get("/api/health", (_req, res) => {
   res.json({ status: "ok" });

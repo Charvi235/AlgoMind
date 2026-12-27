@@ -235,7 +235,7 @@ setSoloTotalSteps(data.totalSteps);
 } | null>(null);
 
 const [liveTotalSteps, setLiveTotalSteps] = useState(0);
-const [liveRound, setLiveRound] = useState(round);
+const [, setLiveRound] = useState(round);
   const [cellFlash, setCellFlash] =
     useState<CellFlash>(null);
 

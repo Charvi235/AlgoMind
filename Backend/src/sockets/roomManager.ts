@@ -126,8 +126,13 @@ export function joinRoomByCode(
 }
 
 /**
- * Returns a matched Room if someone was already waiting in the queue
- * for this gameType, otherwise queues this socket and returns null.
+ * Returns a matched Room if a suitable opponent is already waiting in the
+ * queue for this gameType, otherwise queues this socket and returns null.
+ *
+ * Safety invariants:
+ *  - The same socketId is never added to a queue twice.
+ *  - A logged-in user (non-undefined userId) is never matched with another
+ *    socket that carries the same userId (same account, two tabs).
  */
 export function joinRandomQueue(
   gameType: string,
@@ -137,8 +142,21 @@ export function joinRandomQueue(
 ): Room | null {
   const queue = randomQueues.get(gameType) ?? [];
 
-  if (queue.length > 0) {
-    const opponent = queue.shift()!;
+  // Reject if this socket is already waiting in this queue.
+  if (queue.some((p) => p.socketId === socketId)) return null;
+
+  // Find the first queued player that is not the same socket AND not the
+  // same logged-in user (prevents a user from matching with their own tab).
+  const opponentIdx = queue.findIndex(
+    (p) =>
+      p.socketId !== socketId &&
+      !(userId && p.userId && p.userId === userId),
+  );
+
+  if (opponentIdx !== -1) {
+    // Remove the matched opponent from the queue (splice is O(n) but queues
+    // are small, so this is fine).
+    const [opponent] = queue.splice(opponentIdx, 1);
     randomQueues.set(gameType, queue);
 
     const roomId = randomUUID();
@@ -161,6 +179,7 @@ export function joinRandomQueue(
     return room;
   }
 
+  // No compatible opponent found — queue this socket.
   queue.push({ socketId, userId, username });
   randomQueues.set(gameType, queue);
   return null;
@@ -200,4 +219,9 @@ export function handleDisconnect(socketId: string): Room | null {
   for (const gameType of randomQueues.keys()) leaveQueue(gameType, socketId);
   const room = getRoomBySocket(socketId);
   return room;
+}
+
+/** Remove a socket from every random-matchmaking queue (all game types). */
+export function leaveAllQueues(socketId: string): void {
+  for (const gameType of randomQueues.keys()) leaveQueue(gameType, socketId);
 }
